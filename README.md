@@ -30,7 +30,7 @@ python ismara_uploader.py [-h] [-e EMAIL] [-p PROJECT]
 * -e EMAIL |: email address
 * -p PROJECT : project name
 * -t : data type {microarray,rnaseq,chipseq}, default: rnaseq
-* -o : organism id or genome version  {human,mouse,rat,zebrafish,yeast,ecoli,arabidopsis,hg18,mm9,hg19,mm10,rn6,e_coli,sacSer2,arTal,dr11}, default: hg38
+* -o : organism id or genome version  {human,mouse,rat,zebrafish,yeast,ecoli,arabidopsis,hg18,mm9,hg19,mm10,hg38,mm39,rn6,e_coli,sacSer2,arTal,dr11}, default: hg38
 * --mirna : Run with miRNA
 * --file-list : list of files/links/SRR, ascii text, one line per file path. Supported file formats: .CEL, .FASTQ, .BAM, .BED, .SAM.
 
@@ -77,8 +77,15 @@ SRR12348 6hours_rep1
 #### ISMARA file format support
 The following file formats are supported:
 * **microarray** : .cel files
-* **rnaseq/chipseq** : .fastq[.gz], .bed[.gz], .bam
-* *all* : .zip, .tar.gz archives containing files of the above formats
+* **rnaseq/chipseq** : .fastq[.gz], .fq[.gz], .bed[.gz], .bam, .sam[.gz]
+* *all* : .zip, .tar, .tar.gz, .tgz, .tar.bz2 archives containing files of the above formats
+
+File names may contain only letters (A-Z, a-z), digits, spaces and the characters `_ . ( ) [ ] { } + -`,
+and must not start with a dot. The script checks all files in the list before it uploads anything and stops
+if a file does not exist or would be rejected by the server.
+
+If an upload or the job submission fails, the script stops with an error message which contains the id of
+your submission (`data_...`). Please send this id to the ISMARA administrators if you need help.
  
 
 ### Example
@@ -93,7 +100,7 @@ Let's assume that you have three fastq files with human rnaseq data.
 
 2. We run the script in background:
 ```shell
-nohup python ismara_uploader.py -e user@example.com -p "my cool project" -t rnaseq -o hg19 \
+nohup python ismara_uploader.py -e user@example.com -p "my cool project" -t rnaseq -o hg38 \
     --mirna --file-list file_list.txt &>ismara_uploader.out &
 ```
 

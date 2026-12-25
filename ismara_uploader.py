@@ -9,8 +9,25 @@ import requests
 import time
 import sys
 
-UPLOAD_URL = "https://ismara.unibas.ch/mara/upload"
-RUN_URL = "https://ismara.unibas.ch/mara/run"
+BASE_URL = "https://ismara.unibas.ch/mara"
+UPLOAD_URL = BASE_URL + "/upload"
+RUN_URL = BASE_URL + "/run"
+SAVE_JSON_URL = BASE_URL + "/save_json"
+GET_SD_URL = BASE_URL + "/get_sd"
+# (connect, read) timeouts in seconds for every request
+TIMEOUT = (10, 600)
+MAX_RETRIES = 20
+
+# the same rules as on the ISMARA server: other files are rejected there
+ALLOWED_EXTENSIONS = (".zip", ".tar", ".tgz", ".tar.gz", ".tar.bz2",
+                      ".fastq", ".fq", ".fastq.gz", ".fq.gz",
+                      ".bed", ".bed.gz", ".bam", ".bam.gz", ".sam", ".sam.gz",
+                      ".cel", ".cel.gz")
+SAFE_FILENAME_RE = re.compile(r"[A-Za-z0-9_. ()\[\]{}+\-]+\Z")
+SRR_RE = re.compile(r"^SRR\d+(\s+\S+)?")
+URL_RE = re.compile(r"^(http://|https://|ftp://)")
+SAVE_DIR_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]{0,127}\Z")
+
 
 def main():
     parser = argparse.ArgumentParser(
@@ -39,32 +56,39 @@ def main():
                         dest='use_mirna',
                         action='store_true',
                         default=False)
-    
+
     parser.add_argument('--file-list',
                         help="list of files, ascii text, one line per file path. Supported file formats: .CEL, .FASTQ, .BAM, .BED, .SAM.",
                         dest="file_list",
                         required=True)
-    
+
     args = parser.parse_args()
 
-    # check if files exists
+    # check the file list before anything is uploaded
     file_sizes = {}
     with open(args.file_list) as fin:
-        files = [line.strip() for line in fin]
+        files = [line.strip() for line in fin if line.strip() != '']
+    errors = []
     for myfile in files:
-        if re.match(r'^SRR\d+$', myfile) or re.match(r'^SRR\d+\s+\S+', myfile):
+        if SRR_RE.match(myfile) or URL_RE.match(myfile):
             continue
-        if re.match(r'^(http://|https://|ftp://)', myfile):
+        if not os.path.isfile(myfile):
+            errors.append("File %s does not exist." % myfile)
             continue
-        if not os.path.exists(myfile):
-            raise BaseException("File %s does not exist." % myfile)
+        error = check_file_name(os.path.basename(myfile))
+        if error:
+            errors.append("File %s: %s" % (myfile, error))
+            continue
         file_sizes[myfile] = "%.4f GB"  % (os.path.getsize(myfile)/1024./1024./1024.)
+    if not files:
+        errors.append("File list %s is empty." % args.file_list)
+    if errors:
+        sys.exit("Error: nothing was uploaded.\n" + "\n".join(errors))
     logging.warning("File list check complete.")
-        
+
     # init session
     upload_session = requests.Session()
     upload_session.verify = True
-    upload_session.timeout = (10, 600)
     save_dir = get_sd(upload_session)
 
     # save user parameters
@@ -92,47 +116,32 @@ def main():
 
     # save job parameters in advance
     try:
-        r =  upload_session.post("https://ismara.unibas.ch/mara/save_json",
-                                 data={"sd": save_dir,
-                                       "data":json.dumps(job_data)})
-    except:
+        r = upload_session.post(SAVE_JSON_URL,
+                                data={"sd": save_dir,
+                                      "data": json.dumps(job_data)},
+                                timeout=TIMEOUT)
+        if not r.text.startswith("Success"):
+            logging.warning("Could not save user parameters: %s", r.text.strip())
+    except Exception:
         logging.warning("Error: Could not save user parameters!\n%s!", str(sys.exc_info()))
-    
+
     srr_list = []
     url_list = []
     upload_counter = 1
     for f in files:
-        if re.match(r'^SRR\d+$', f) or re.match(r'^SRR\d+\s+\S+', f):
+        if SRR_RE.match(f):
             srr_list.append(f)
             continue
-        if re.match(r'^(http://|https://|ftp://)', f):
+        if URL_RE.match(f):
             url_list.append(f)
             continue
         logging.warning("Uploading %s (%d/%d)." % (f, upload_counter, len(files)))
         with open(f, 'rb') as fin:
-            index=0
-            headers={}
-            content_size = os.path.getsize(f)
+            index = 0
             file_name = os.path.basename(f)
-            for chunk in read_in_chunks(fin):
-                offset = index + len(chunk)
-                headers['Content-Type'] = 'application/octet-stream'
-                headers['Content-length'] = str(content_size)
-                headers['Content-Range'] = 'bytes %s-%s/%s' % (index, offset, content_size)
-                index = offset
-                error = ''
-                for i in range(20):
-                    try:
-                        r =  upload_session.post(UPLOAD_URL, files={"files[]":(file_name, chunk)},
-                                                 data={"sd": save_dir})
-                        error = ''
-                        break
-                    except:
-                        error = sys.exc_info()[0]
-                        logging.warning("Connection problem: %s!!!\nRetrying to re-upload data. Retry %d", str(sys.exc_info()), i+1)
-                        time.sleep(i * 60)
-                if error != '':
-                    logging.warning("Could not upload the data! Please report this id to ISMARA administrators: %s!", save_dir)
+            for chunk_index, chunk in enumerate(read_in_chunks(fin)):
+                upload_chunk(upload_session, save_dir, file_name, chunk, chunk_index, index)
+                index += len(chunk)
         logging.warning("Finished uploading %s (%d/%d)." % (f, upload_counter, len(files)))
         upload_counter += 1
 
@@ -150,16 +159,61 @@ def main():
                                            "organism": job_data["organism"],
                                            "url_list": "\n".join(url_list),
                                            "srr_list": "\n".join(srr_list),
-                                           "mirna": use_mirna})
-    print("\n>>>>>>>>>>\nHere is link to your submission:\n    https:///ismara.unibas.ch%s" % (r.text.strip()))
+                                           "mirna": use_mirna},
+                            timeout=TIMEOUT)
+    answer = r.text.strip()
+    if r.status_code != 200 or not answer.startswith("/ISMARA/"):
+        sys.exit("Error: the job was not started: %s (HTTP %d)\n"
+                 "Please report this id to ISMARA administrators: %s" % (answer[:500], r.status_code, save_dir))
+    print("\n>>>>>>>>>>\nHere is link to your submission:\n    https://ismara.unibas.ch%s" % answer)
+
+
+def check_file_name(file_name):
+    """ Return an error message if the server would reject this file name, else '' """
+    if not file_name.lower().endswith(ALLOWED_EXTENSIONS):
+        return "unsupported file type, allowed are: %s" % ", ".join(ALLOWED_EXTENSIONS)
+    if file_name.startswith(".") or len(file_name) > 254 or not SAFE_FILENAME_RE.match(file_name):
+        return "file name may contain only letters A-Z a-z, digits, spaces and _ . ( ) [ ] { } + -, and must not start with a dot"
+    return ''
+
+
+def upload_chunk(mysession, save_dir, file_name, chunk, chunk_index, offset):
+    """ Upload one chunk of a file. The byte offset lets the server cut the file
+    before appending, so a retried chunk is never stored twice. """
+    error = ''
+    for i in range(MAX_RETRIES):
+        try:
+            r = mysession.post(UPLOAD_URL,
+                               files={"files[]": (file_name, chunk)},
+                               data={"sd": save_dir,
+                                     "dzchunkindex": str(chunk_index),
+                                     "dzchunkbyteoffset": str(offset)},
+                               timeout=TIMEOUT)
+            r.raise_for_status()
+            answer = r.json()['files'][0]
+            if answer['error']:
+                # the server refused the file: retrying will not help
+                sys.exit("Error: the server rejected %s: %s\nNothing was submitted. Job id: %s"
+                         % (file_name, answer['error'], save_dir))
+            if int(answer['size']) == offset + len(chunk):
+                return
+            error = "file size on the server is %s, expected %d" % (answer['size'], offset + len(chunk))
+        except (requests.RequestException, ValueError, KeyError, IndexError):
+            error = str(sys.exc_info()[1])
+        logging.warning("Connection problem: %s!!!\nRetrying to re-upload data. Retry %d", error, i+1)
+        time.sleep(i * 60)
+    sys.exit("Could not upload %s: %s\nNothing was submitted. Please report this id to ISMARA administrators: %s"
+             % (file_name, error, save_dir))
 
 
 def get_sd(mysession):
     """ get name of working directory for a project """
-    url = "https://ismara.unibas.ch/mara/get_sd"
-    res = mysession.get(url)
-    res = [x for x in res.iter_lines()][0].decode("utf-8")
-    return(res)
+    res = mysession.get(GET_SD_URL, timeout=TIMEOUT)
+    res.raise_for_status()
+    save_dir = res.text.strip()
+    if not SAVE_DIR_RE.match(save_dir):
+        sys.exit("Error: unexpected answer from the ISMARA server: %s" % save_dir[:500])
+    return save_dir
 
 
 def read_in_chunks(file_object, chunk_size=50000000):
